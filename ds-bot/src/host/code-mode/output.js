@@ -8,10 +8,20 @@ export const ECHO_MIN_BYTES = 1024
 export const MAX_OUTPUT_ITEMS = 1024
 export const MAX_OUTPUT_BYTES = 5 * 1024 * 1024
 export const MAX_SESSION_LOG_BYTES = 64 * 1024 * 1024
+// Filesystems cap a single path segment at 255 bytes (NAME_MAX on POSIX, 255
+// UTF-16 units on Windows), and providers may return arbitrarily long callIds,
+// so sanitized segments fold any overflow into a content hash (as memory.js
+// safeId does), well below the cap even with the ".log" suffix.
+export const MAX_SEGMENT_BYTES = 128
 
 function sanitizeSegment(value, fallback = 'default') {
   const clean = String(value ?? '').replace(/[^a-zA-Z0-9._-]/g, '_')
-  return clean || fallback
+  if (!clean) return fallback
+  if (clean.length <= MAX_SEGMENT_BYTES) return clean
+  // The charset above is ASCII, so length is the byte length; keep a readable
+  // head plus a hash of the full id so distinct long ids stay distinct.
+  const digest = sha1Hex(clean).slice(0, 12)
+  return `${clean.slice(0, MAX_SEGMENT_BYTES - digest.length - 1)}-${digest}`
 }
 
 function sha1Hex(text) {

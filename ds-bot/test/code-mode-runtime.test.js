@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync, utimesSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import {
   AUTO_READ_MAX_BYTES,
@@ -25,6 +25,7 @@ import {
   ECHO_MIN_BYTES,
   MAX_OUTPUT_BYTES,
   MAX_OUTPUT_ITEMS,
+  MAX_SEGMENT_BYTES,
   MAX_SESSION_LOG_BYTES,
   ScriptOutputLedger,
   cutHeadTailUtf8,
@@ -568,6 +569,52 @@ test('output: SHA-1 echo detection, read exemption, 64 KiB shared cap, secret re
     assert.equal(existsSync(evictLedger.logPath), true)
     evictLedger.close()
     ledger.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('output: long provider callIds stay under NAME_MAX in script-log paths (#4884)', () => {
+  const dir = makeTempDir('ds-bot-seg-')
+  try {
+    // Short ids keep their exact sanitized names: no truncation, no hash.
+    const shortLedger = new ScriptOutputLedger({ logDir: dir, sessionId: 'sess/1', callId: 'call:1' })
+    assert.equal(basename(shortLedger.sessionLogDir), 'sess_1')
+    assert.equal(basename(shortLedger.logPath), 'call_1.log')
+
+    // An id past the cap folds into a readable head plus a content hash; the
+    // final ".log" name stays far below the 255-byte segment limit that made
+    // appendFileSync fail with ENAMETOOLONG on macOS/APFS.
+    const longId = `call_${'x'.repeat(600)}`
+    const ledger = new ScriptOutputLedger({ logDir: dir, sessionId: 'sess-long', callId: longId })
+    const logName = basename(ledger.logPath)
+    assert.equal(Buffer.byteLength(logName, 'utf8'), MAX_SEGMENT_BYTES + '.log'.length)
+    assert.match(logName, /^call_x{110}-[0-9a-f]{12}\.log$/)
+
+    // The log file must actually be creatable at that path (the reported bug).
+    ledger.writeLogSection('h', 'body')
+    assert.ok(existsSync(ledger.logPath))
+    assert.match(readFileSync(ledger.logPath, 'utf8'), /## h\nbody/)
+
+    // Distinct long ids stay distinct; the same id maps to the same path.
+    const other = new ScriptOutputLedger({ logDir: dir, sessionId: 'sess-long', callId: `call_${'y'.repeat(600)}` })
+    assert.notEqual(other.logPath, ledger.logPath)
+    const again = new ScriptOutputLedger({ logDir: dir, sessionId: 'sess-long', callId: longId })
+    assert.equal(again.logPath, ledger.logPath)
+
+    // The session directory segment is bounded the same way, and multibyte ids
+    // cannot smuggle extra UTF-8 bytes past the cap.
+    const wideLedger = new ScriptOutputLedger({ logDir: dir, sessionId: '会'.repeat(300), callId: 'c1' })
+    assert.ok(Buffer.byteLength(basename(wideLedger.sessionLogDir), 'utf8') <= MAX_SEGMENT_BYTES)
+    wideLedger.writeLogSection('h', 'body')
+    assert.ok(existsSync(wideLedger.logPath))
+
+    // Boundary: exactly at the cap is untouched, one character over folds.
+    const exact = 'a'.repeat(MAX_SEGMENT_BYTES)
+    const exactLedger = new ScriptOutputLedger({ logDir: dir, sessionId: 's', callId: exact })
+    assert.equal(basename(exactLedger.logPath), `${exact}.log`)
+    const overLedger = new ScriptOutputLedger({ logDir: dir, sessionId: 's', callId: `${exact}b` })
+    assert.ok(Buffer.byteLength(basename(overLedger.logPath), 'utf8') <= MAX_SEGMENT_BYTES + '.log'.length)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
